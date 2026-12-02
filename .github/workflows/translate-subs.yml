@@ -35,7 +35,7 @@ on:
         default: small
         options: [tiny, base, small, medium]
       episode:
-        description: "رقم الحلقة إن كان مسلسلاً (اختياري: الملفات فقط ولا يُعدَّل السجل)"
+        description: "الحلقة إن كان مسلسلاً بصيغة موسم-حلقة مثل 1-3 (يُحدَّث سجل الحلقة؛ يجب أن تكون محفوظة في data_films.json)"
         required: false
       update_record:
         description: "إضافة المسارات إلى سجل الفيلم؟"
