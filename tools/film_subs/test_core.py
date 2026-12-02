@@ -24,4 +24,12 @@ s = compose_srt(out)
 assert "00:00:01,000 --> 00:00:02,500" in s and parse_srt(s)[0].start == 1.0
 assert wrap_lines("a " * 60).count("\n") == 1
 assert len(split_long_cue(Cue(0, 10, "word " * 40 + ". " + "x " * 30))) >= 2
+from subs_core import parse_episode
+assert parse_episode("1-3") == (1, 3) and parse_episode("2:10") == (2, 10) and parse_episode("4") == (1, 4) and parse_episode(" 3x7 ") == (3, 7)
+for bad in ("", "0", "1-0", "0-1", "a", "1-2-3", "e3"):
+    try:
+        parse_episode(bad)
+        raise AssertionError("يجب أن يرفض: " + bad)
+    except ValueError:
+        pass
 print("OK", len(out))

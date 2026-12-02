@@ -15,7 +15,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(__file__))
-from subs_core import Cue, compose_srt, parse_srt, split_long_cue, translate_cues  # noqa: E402
+from subs_core import Cue, compose_srt, parse_episode, parse_srt, split_long_cue, translate_cues  # noqa: E402
 
 FILM_ID = os.environ["FILM_ID"].strip()
 EPISODE = os.environ.get("EPISODE", "").strip()
@@ -34,7 +34,17 @@ NLLB = {"ar": "arb_Arab", "en": "eng_Latn", "fr": "fra_Latn", "es": "spa_Latn", 
         "ur": "urd_Arab", "he": "heb_Hebr", "uk": "ukr_Cyrl", "sv": "swe_Latn", "vi": "vie_Latn", "th": "tha_Thai"}
 
 OUT = Path("out")
-BASE = OUT / "films" / FILM_ID / (f"e{EPISODE}" if EPISODE else "")
+def _ep_dir() -> str:
+    if not EPISODE:
+        return ""
+    try:
+        s, n = parse_episode(EPISODE)
+    except ValueError as e:
+        sys.exit(f"::error::{e}")
+    return f"s{s}e{n}"
+
+
+BASE = OUT / "films" / FILM_ID / _ep_dir()
 report = {"film_id": FILM_ID, "episode": EPISODE, "files": [], "errors": [], "source_lang": ""}
 
 

@@ -149,3 +149,11 @@ def translate_cues(cues: list, translate_fn, batch: int = 24, progress=None) -> 
             if p.strip():
                 out.append(Cue(c.start, c.end, wrap_lines(p)))
     return out
+
+
+def parse_episode(ep: str):
+    """\"1-3\" أو \"1:3\" أو \"1x3\" ← (موسم 1، حلقة 3)؛ رقم وحده \"3\" ← (1، 3). يرمي ValueError إن كانت الصيغة خاطئة."""
+    m = re.fullmatch(r"\s*(?:(\d+)\s*[-:xX]\s*)?(\d+)\s*", ep or "")
+    if not m or int(m.group(2)) < 1 or (m.group(1) is not None and int(m.group(1)) < 1):
+        raise ValueError("صيغة الحلقة: موسم-حلقة مثل 1-3 (الأرقام تبدأ من 1)")
+    return int(m.group(1) or 1), int(m.group(2))
