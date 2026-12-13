@@ -1,0 +1,80 @@
+name: Kaggle worker
+
+# يشغّل عامل معالجة الفيديو على Kaggle (دفتر script خاص بك) من التطبيق: لمبتا CPU وGPU وزر «تشغيل».
+# الأسرار المطلوبة في المستودع: KAGGLE_USERNAME و KAGGLE_KEY (من kaggle.com ← Settings ← API).
+# الإيقاف: أمر shutdown من التطبيق عبر Render، والعامل يغلق نفسه بعد 15 دقيقة خمول؛
+# و --timeout هنا سقف احتياطي لعمر الجلسة.
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: "نوع العامل: cpu (قص وتحويل، لا يستهلك حصة GPU) أو gpu"
+        type: choice
+        default: cpu
+        options: [cpu, gpu]
+      max_hours:
+        description: "سقف احتياطي لعمر الجلسة بالساعات"
+        default: "4"
+
+permissions:
+  contents: read
+
+jobs:
+  push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install kaggle (latest)
+        run: pip install --upgrade kaggle
+      - name: Prepare kernel
+        env:
+          KIND: ${{ inputs.kind }}
+          KUSER: ${{ secrets.KAGGLE_USERNAME }}
+        run: |
+          set -euo pipefail
+          [ -n "$KUSER" ] || { echo "::error::أضف السر KAGGLE_USERNAME في Settings ← Secrets"; exit 1; }
+          mkdir -p /tmp/k
+          sed "s/^KIND = \"cpu\"/KIND = \"$KIND\"/" kaggle/video_processor_worker.py > /tmp/k/video_processor_worker.py
+          GPU=false; [ "$KIND" = "gpu" ] && GPU=true
+          cat > /tmp/k/kernel-metadata.json <<JSON
+          {
+            "id": "$KUSER/khayal-video-$KIND",
+            "title": "khayal video $KIND",
+            "code_file": "video_processor_worker.py",
+            "language": "python",
+            "kernel_type": "script",
+            "is_private": "true",
+            "enable_gpu": "$GPU",
+            "enable_internet": "true",
+            "dataset_sources": [],
+            "competition_sources": [],
+            "kernel_sources": []
+          }
+          JSON
+          cat /tmp/k/kernel-metadata.json
+      - name: Push (with retries)
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          MAX_HOURS: ${{ inputs.max_hours }}
+        run: |
+          set -uo pipefail
+          T=$(( ${MAX_HOURS:-4} * 3600 ))
+          for i in 1 2 3 4; do
+            # الخيار --timeout في النسخ الحديثة؛ إن لم تعرفه نسخة الأداة نكرر بدونه
+            if kaggle kernels push -p /tmp/k --timeout "$T" 2>&1 | tee /tmp/out.txt && ! grep -qi "error\|unrecognized" /tmp/out.txt; then
+              echo "تم الدفع"; exit 0
+            fi
+            if grep -qi "unrecognized" /tmp/out.txt; then
+              if kaggle kernels push -p /tmp/k 2>&1 | tee /tmp/out.txt && ! grep -qi "error" /tmp/out.txt; then echo "تم الدفع"; exit 0; fi
+            fi
+            echo "المحاولة $i فشلت (قد يكون 5xx عابراً) — أنتظر ثم أعيد"
+            sleep $((i * 20))
+          done
+          echo "::error::فشل الدفع إلى Kaggle بعد 4 محاولات. الأسباب الشائعة: رقم الهاتف غير موثّق في الحساب، أو الإنترنت غير مفعّل للدفاتر، أو اسم/مفتاح خاطئ."
+          cat /tmp/out.txt
+          exit 1
