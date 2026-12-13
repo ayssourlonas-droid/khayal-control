@@ -41,6 +41,8 @@ import traceback
 
 RENDER_WS_URL = "wss://render-khayal.onrender.com/ws/kaggle_video"
 RECONNECT_DELAY_SECONDS = 5
+KIND = "cpu"  # cpu | gpu — يستبدله workflow التشغيل (kaggle-worker.yml) حسب نوع الجلسة
+IDLE_EXIT_SECONDS = 900  # يغلق العامل نفسه بعد 15 دقيقة بلا أوامر لحماية حصة Kaggle
 WORK_DIR = "/kaggle/working/video_work"
 
 REMOVE_WM_LICENSES = {"CC0-1.0", "CC0", "PUBLIC-DOMAIN", "OWNED"}
@@ -705,8 +707,20 @@ async def listen_forever():
                         data = json.loads(raw)
                     except json.JSONDecodeError:
                         continue
+                    tgt = str(data.get("target", "")).lower()
+                    if data.get("command") == "shutdown":
+                        # إيقاف من التطبيق: target فارغ/all أو نوع هذا العامل
+                        if tgt in ("", "all", KIND):
+                            print("🛑 أمر إيقاف — يغلق العامل")
+                            await send_result({"status": "shutdown", "kind": KIND})
+                            await asyncio.sleep(1)
+                            os._exit(0)
+                        continue
                     if data.get("command") in ("process_video", "split_tracks", "hls_publish"):
+                        if tgt and tgt != KIND:
+                            continue  # الأمر لعامل آخر (cpu/gpu)
                         print("📥 أمر:", data.get("command"), data.get("request_id"))
+                        _touch()
                         await command_queue.put(data)
         except Exception as e:
             print("⚠️ فشل الاتصال (%s: %s) — إعادة المحاولة بعد %ds" % (type(e).__name__, e, RECONNECT_DELAY_SECONDS))
@@ -715,17 +729,43 @@ async def listen_forever():
         await asyncio.sleep(RECONNECT_DELAY_SECONDS)
 
 
+_last_activity = time.time()
+_busy = False
+
+
+def _touch():
+    global _last_activity
+    _last_activity = time.time()
+
+
+async def idle_watchdog():
+    """يغلق العامل (وبالتالي جلسة Kaggle) إذا مرّ وقت طويل بلا أوامر، كي لا تُستهلك الحصة."""
+    while True:
+        await asyncio.sleep(30)
+        if not _busy and time.time() - _last_activity > IDLE_EXIT_SECONDS:
+            print("💤 خمول %d ثانية — يغلق العامل نفسه" % IDLE_EXIT_SECONDS)
+            await send_result({"status": "shutdown", "kind": KIND, "reason": "idle"})
+            await asyncio.sleep(1)
+            os._exit(0)
+
+
 async def worker_loop():
+    global _busy
     while True:
         cmd = await command_queue.get()
-        await process(cmd, send_result)
+        _busy = True
+        try:
+            await process(cmd, send_result)
+        finally:
+            _busy = False
+            _touch()
         print("🔁 بانتظار أمر جديد...")
 
 
 async def main():
     global command_queue
     command_queue = asyncio.Queue()
-    await asyncio.gather(listen_forever(), worker_loop())
+    await asyncio.gather(listen_forever(), worker_loop(), idle_watchdog())
 
 
 if __name__ == "__main__":
