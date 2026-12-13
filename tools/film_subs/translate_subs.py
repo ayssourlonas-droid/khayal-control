@@ -97,7 +97,12 @@ def transcribe(media: Path):
     log(f"Whisper: {WHISPER_MODEL} على CPU (قد يستغرق ساعات للأفلام الطويلة)")
     model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 4)
     lang = None if SOURCE_LANG == "auto" else SOURCE_LANG
-    segs, info = model.transcribe(str(wav), language=lang, vad_filter=True, beam_size=5, condition_on_previous_text=False)
+    # نقرأ الـwav بأنفسنا ونمرّره مصفوفةً: يتجاوز فك الترميز عبر مكتبة av (إصدارها يتعارض أحياناً مع faster-whisper)
+    import wave  # noqa: PLC0415
+    import numpy as np  # noqa: PLC0415
+    with wave.open(str(wav), "rb") as wf:
+        audio = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+    segs, info = model.transcribe(audio, language=lang, vad_filter=True, beam_size=5, condition_on_previous_text=False)
     cues, t0 = [], time.time()
     for s in segs:
         txt = s.text.strip()
