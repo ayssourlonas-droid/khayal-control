@@ -1,7 +1,12 @@
 name: Kaggle worker
 
+# العنوان يحمل النوع كي تقرأ لمبتا التطبيق حالة كل عامل من GitHub
+run-name: Kaggle ${{ inputs.kind }}
+
 # يشغّل عامل معالجة الفيديو على Kaggle (دفتر script خاص بك) من التطبيق: لمبتا CPU وGPU وزر «تشغيل».
-# الأسرار المطلوبة في المستودع: KAGGLE_USERNAME و KAGGLE_KEY (من kaggle.com ← Settings ← API).
+# الأسرار المطلوبة في المستودع: KAGGLE_USERNAME (اسم المستخدم فقط) و KAGGLE_API_TOKEN (التوكن الجديد: kaggle.com ← Settings ← API Tokens).
+# (احتياطاً يقبل أيضاً KAGGLE_KEY القديم بدل التوكن.)
+# يبقى الـjob يعمل ما دام الدفتر يعمل على Kaggle، فيدل شكل التشغيل في GitHub على حالة العامل (لمبة التطبيق).
 # الإيقاف: أمر shutdown من التطبيق عبر Render، والعامل يغلق نفسه بعد 15 دقيقة خمول؛
 # و --timeout هنا سقف احتياطي لعمر الجلسة.
 on:
@@ -22,7 +27,7 @@ permissions:
 jobs:
   push:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -56,25 +61,46 @@ jobs:
           }
           JSON
           cat /tmp/k/kernel-metadata.json
-      - name: Push (with retries)
+      - name: Push then wait while the kernel runs
         env:
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           MAX_HOURS: ${{ inputs.max_hours }}
+          KIND: ${{ inputs.kind }}
         run: |
           set -uo pipefail
-          T=$(( ${MAX_HOURS:-4} * 3600 ))
+          [ -n "${KAGGLE_API_TOKEN:-}" ] || unset KAGGLE_API_TOKEN
+          [ -n "${KAGGLE_KEY:-}" ] || unset KAGGLE_KEY
+          if [ -z "${KAGGLE_API_TOKEN:-}" ] && [ -z "${KAGGLE_KEY:-}" ]; then
+            echo "::error::أضف السر KAGGLE_API_TOKEN (أو KAGGLE_KEY القديم) في Settings ← Secrets"; exit 1
+          fi
+          H=${MAX_HOURS:-4}; [ "$H" -gt 5 ] 2>/dev/null && H=5   # سقف GitHub للـjob ست ساعات
+          T=$(( H * 3600 ))
+          ok=0
           for i in 1 2 3 4; do
             # الخيار --timeout في النسخ الحديثة؛ إن لم تعرفه نسخة الأداة نكرر بدونه
-            if kaggle kernels push -p /tmp/k --timeout "$T" 2>&1 | tee /tmp/out.txt && ! grep -qi "error\|unrecognized" /tmp/out.txt; then
-              echo "تم الدفع"; exit 0
-            fi
+            if kaggle kernels push -p /tmp/k --timeout "$T" 2>&1 | tee /tmp/out.txt && ! grep -qi "error\|unrecognized" /tmp/out.txt; then ok=1; break; fi
             if grep -qi "unrecognized" /tmp/out.txt; then
-              if kaggle kernels push -p /tmp/k 2>&1 | tee /tmp/out.txt && ! grep -qi "error" /tmp/out.txt; then echo "تم الدفع"; exit 0; fi
+              if kaggle kernels push -p /tmp/k 2>&1 | tee /tmp/out.txt && ! grep -qi "error" /tmp/out.txt; then ok=1; break; fi
             fi
             echo "المحاولة $i فشلت (قد يكون 5xx عابراً) — أنتظر ثم أعيد"
             sleep $((i * 20))
           done
-          echo "::error::فشل الدفع إلى Kaggle بعد 4 محاولات. الأسباب الشائعة: رقم الهاتف غير موثّق في الحساب، أو الإنترنت غير مفعّل للدفاتر، أو اسم/مفتاح خاطئ."
-          cat /tmp/out.txt
-          exit 1
+          if [ "$ok" != 1 ]; then
+            echo "::error::فشل الدفع إلى Kaggle بعد 4 محاولات. الأسباب الشائعة: رقم الهاتف غير موثّق في الحساب، أو الإنترنت غير مفعّل للدفاتر، أو توكن/اسم خاطئ."
+            cat /tmp/out.txt; exit 1
+          fi
+          echo "تم الدفع. أنتظر انتهاء الدفتر (يبقى هذا الـjob شغّالاً ما دام يعمل)"
+          END=$(( $(date +%s) + T ))
+          seen=0
+          while [ "$(date +%s)" -lt "$END" ]; do
+            sleep 60
+            st=$(kaggle kernels status "$KAGGLE_USERNAME/khayal-video-$KIND" 2>&1 || true)
+            echo "$(date +%H:%M) $st"
+            if echo "$st" | grep -qi "running"; then seen=1; fi
+            if echo "$st" | grep -qi "complete\|cancel\|error"; then
+              if [ "$seen" = 1 ] || echo "$st" | grep -qi "error\|cancel"; then echo "انتهى الدفتر"; exit 0; fi
+            fi
+          done
+          echo "بلغ السقف الاحتياطي ($H ساعة) — ينتهي هذا الـjob (قد يستمر الدفتر حتى يغلق نفسه بعد الخمول)"
