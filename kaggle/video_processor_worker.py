@@ -195,6 +195,42 @@ def build_plan(cmd, src, src_info, wm_path=None, audio_path=None, audio_info=Non
             raise PlanError("إزالة العلامة تحتاج المنطقة value={x,y,w,h} بالبكسل")
         vf.append("delogo=x=%d:y=%d:w=%d:h=%d" % (int(reg["x"]), int(reg["y"]), int(reg["w"]), int(reg["h"])))
 
+    # ---------- حذف مقاطع من الوسط (cut) ----------
+    af = []
+    if "cut" in ops:
+        segs = []
+        for sg in (ops["cut"].get("value") or []):
+            if isinstance(sg, dict):
+                a_, b_ = _num(sg.get("start")), _num(sg.get("end"))
+                if a_ is not None and b_ is not None and b_ > a_:
+                    # الأزمنة مطلقة في الفيلم؛ بعد -ss تبدأ الخطوط الزمنية من صفر
+                    a_, b_ = a_ - (t_start or 0.0), b_ - (t_start or 0.0)
+                    if b_ > 0:
+                        segs.append((max(a_, 0.0), b_))
+        if segs:
+            expr = "+".join("between(t\\,%g\\,%g)" % (a_, b_) for a_, b_ in segs)
+            vf.append("select='not(%s)',setpts=N/FRAME_RATE/TB" % expr)
+            af.append("aselect='not(%s)',asetpts=N/SR/TB" % expr)
+            eff = max(eff - sum(min(b_, eff) - a_ for a_, b_ in segs if a_ < eff), 0.1)
+
+    # ---------- طمس مناطق (blur): بإحداثيات الفيلم الأصلي، قبل أي اقتصاص ----------
+    if "blur" in ops:
+        regs = ops["blur"].get("value")
+        regs = regs if isinstance(regs, list) else [regs]
+        n_ = 0
+        for rg in regs:
+            if isinstance(rg, dict) and all(k in rg for k in ("x", "y", "w", "h")):
+                x_, y_, w_, h_ = [max(int(_num(rg[k], 0)), 0) for k in ("x", "y", "w", "h")]
+                if w_ < 4 or h_ < 4:
+                    continue
+                # نصف قطر الطمس لا يتجاوز ربع أصغر ضلع (قيد boxblur على قنوات اللون)
+                st = min(max(int(_num(rg.get("strength"), 20)), 2), max(min(w_, h_) // 4, 1))
+                n_ += 1
+                vf.append("split=2[bs%d][bt%d];[bs%d]crop=%d:%d:%d:%d,boxblur=%d:2[bb%d];[bt%d][bb%d]overlay=%d:%d"
+                          % (n_, n_, n_, w_, h_, x_, y_, st, n_, n_, n_, x_, y_))
+        if not n_:
+            warnings.append("الطمس بلا مناطق صالحة — تُجوهل")
+
     # ---------- اقتصاص / أبعاد ----------
     if "crop" in ops:
         v = ops["crop"].get("value")
@@ -209,6 +245,47 @@ def build_plan(cmd, src, src_info, wm_path=None, audio_path=None, audio_info=Non
             vf.append("crop=w='trunc(min(iw\\,ih*%.6f)/2)*2':h='trunc(min(ih\\,iw/%.6f)/2)*2'" % (a, a))
         else:
             warnings.append("نسبة الأبعاد غير صالحة — تُجوهلت")
+
+    # ---------- تدوير / قلب ----------
+    if "rotate" in ops:
+        deg = int(_num(ops["rotate"].get("value"), 0)) % 360
+        vf += {90: ["transpose=1"], 180: ["hflip", "vflip"], 270: ["transpose=2"]}.get(deg, [])
+    if "flip" in ops:
+        fv = str(ops["flip"].get("value", "")).lower()
+        if "h" in fv:
+            vf.append("hflip")
+        if "v" in fv:
+            vf.append("vflip")
+
+    # ---------- ألوان ----------
+    if "color" in ops:
+        cv = ops["color"].get("value") or {}
+        if isinstance(cv, dict):
+            br, ct, sa = (_num(cv.get("brightness"), 0.0), _num(cv.get("contrast"), 1.0), _num(cv.get("saturation"), 1.0))
+            if (br, ct, sa) != (0.0, 1.0, 1.0):
+                vf.append("eq=brightness=%.3f:contrast=%.3f:saturation=%.3f" % (min(max(br, -1), 1), min(max(ct, 0), 2), min(max(sa, 0), 3)))
+
+    # ---------- سرعة ----------
+    if "speed" in ops:
+        sp = _num(ops["speed"].get("value"), 1.0) or 1.0
+        sp = min(max(sp, 0.25), 4.0)
+        if abs(sp - 1.0) > 1e-3:
+            vf.append("setpts=PTS/%.6f" % sp)
+            r_ = sp
+            while r_ > 2.0:
+                af.append("atempo=2.0")
+                r_ /= 2.0
+            while r_ < 0.5:
+                af.append("atempo=0.5")
+                r_ /= 0.5
+            af.append("atempo=%.6f" % r_)
+            eff = eff / sp
+
+    # ---------- مستوى الصوت ----------
+    if "volume" in ops:
+        gv = _num(ops["volume"].get("value"), 1.0)
+        if gv is not None and abs(gv - 1.0) > 1e-3:
+            af.append("volume=%.3f" % min(max(gv, 0.0), 4.0))
 
     # ---------- الدقة ----------
     res = str(cmd.get("resolution", ""))
@@ -232,7 +309,6 @@ def build_plan(cmd, src, src_info, wm_path=None, audio_path=None, audio_info=Non
         vf.append("unsharp=5:5:0.8:3:3:0.4")
 
     # ---------- فيد ----------
-    af = []
     if "fade" in ops:
         d = 1.0
         vf += ["fade=t=in:st=0:d=%g" % d]
@@ -245,7 +321,7 @@ def build_plan(cmd, src, src_info, wm_path=None, audio_path=None, audio_info=Non
     sync = ops.get("audio_sync", {}).get("value") or {}
     offset = _num(sync.get("offset_seconds"), 0.0) if isinstance(sync, dict) else 0.0
     use_ext = bool(audio_path)
-    remove_orig = bool(sync.get("remove_original")) if isinstance(sync, dict) else False
+    remove_orig = (bool(sync.get("remove_original")) if isinstance(sync, dict) else False) or ("mute" in ops)
     stretch = bool(sync.get("stretch")) if isinstance(sync, dict) else False
 
     # ---------- إدخالات ffmpeg ----------
