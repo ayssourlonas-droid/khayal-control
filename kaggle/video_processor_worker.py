@@ -43,6 +43,7 @@ RENDER_WS_URL = "wss://render-khayal.onrender.com/ws/kaggle_video"
 RECONNECT_DELAY_SECONDS = 5
 KIND = "cpu"  # cpu | gpu — يستبدله workflow التشغيل (kaggle-worker.yml) حسب نوع الجلسة
 IDLE_EXIT_SECONDS = 900  # يغلق العامل نفسه بعد 15 دقيقة بلا أوامر لحماية حصة Kaggle
+IDLE_AFTER_JOB_SECONDS = 2400  # بعد أول مهمة: ينتظر 40 دقيقة ليتمكن التطبيق من استرجاع النتائج بعد عودة المستخدم
 WORK_DIR = "/kaggle/working/video_work"
 
 REMOVE_WM_LICENSES = {"CC0-1.0", "CC0", "PUBLIC-DOMAIN", "OWNED"}
@@ -265,6 +266,23 @@ def build_plan(cmd, src, src_info, wm_path=None, audio_path=None, audio_info=Non
             if (br, ct, sa) != (0.0, 1.0, 1.0):
                 vf.append("eq=brightness=%.3f:contrast=%.3f:saturation=%.3f" % (min(max(br, -1), 1), min(max(ct, 0), 2), min(max(sa, 0), 3)))
 
+    # ---------- تحسينات ffmpeg (بلا ذكاء اصطناعي) ----------
+    if "deinterlace" in ops:
+        vf.insert(0, "yadif=mode=0")
+    if "denoise" in ops:
+        lvl = str(ops["denoise"].get("value") or "light").lower()
+        vf.append("nlmeans=s=3:p=5:r=11" if lvl == "strong" else "hqdn3d=2:1.5:3:3")
+    if "deband" in ops:
+        vf.append("deband=1thr=0.03:2thr=0.03:3thr=0.03:range=16:blur=1")
+    if "stabilize" in ops:
+        vf += ["format=yuv420p", "deshake=rx=32:ry=32:edge=mirror"]
+    if "sharpen" in ops:
+        vf.append("unsharp=5:5:0.9:5:5:0.0")
+    if "audio_denoise" in ops:
+        af.append("afftdn=nf=-25")
+    if "loudnorm" in ops:
+        af.append("loudnorm=I=-16:TP=-1.5:LRA=11")
+
     # ---------- سرعة ----------
     if "speed" in ops:
         sp = _num(ops["speed"].get("value"), 1.0) or 1.0
@@ -300,6 +318,11 @@ def build_plan(cmd, src, src_info, wm_path=None, audio_path=None, audio_info=Non
         vf.append("fps=%g" % fps_val)
     elif cmd.get("normalize_fps") and src_info["fps"]:
         vf.append("fps=%g" % round(src_info["fps"]))
+
+    # ---------- تنعيم الحركة (رفع عدد الإطارات بالاستيفاء؛ بطيء على المعالج) ----------
+    if "interpolate" in ops:
+        tgt = int(_num(ops["interpolate"].get("value"), 60) or 60)
+        vf.append("minterpolate=fps=%d:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1" % min(max(tgt, 25), 120))
 
     # ---------- تحسين ----------
     if "enhance" in ops or cmd.get("enhance"):
@@ -604,6 +627,103 @@ def streamtape_upload(path, login, key):
 
 # ============================ التنفيذ ============================
 
+ESRGAN_MODELS = {
+    "general": ("realesr-general-x4v3.pth", 32,
+                "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth"),
+    "anime": ("realesr-animevideov3.pth", 16,
+              "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-animevideov3.pth"),
+}
+ESRGAN_MAX_SECONDS = 20 * 60   # أطول مدة (بعد القص) تُرفع بالذكاء الاصطناعي؛ أكثر منها تُستعمل الطريقة الكلاسيكية
+ESRGAN_MAX_INPUT_H = 720       # أعلى ارتفاع مدخل (الإطار أكبر من هذا لا يُضخَّم بالذكاء الاصطناعي)
+
+
+def _gpu_ready():
+    try:
+        import torch
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return False
+
+
+def esrgan_upscale(src, dst, scale, style, info, progress=None):
+    """رفع دقة الفيديو إطاراً إطاراً بنموذج Real-ESRGAN المدمج (SRVGGNetCompact) على GPU، بلا حزمة basicsr.
+    يتطلب torch وGPU وإنترنتاً لتنزيل الأوزان. يرمي استثناءً عند أي فشل ليعود المستدعي للطريقة الكلاسيكية."""
+    import numpy as np
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    fname, nconv, url = ESRGAN_MODELS.get(style, ESRGAN_MODELS["general"])
+
+    class SRVGGNetCompact(nn.Module):
+        def __init__(self, num_in_ch=3, num_out_ch=3, num_feat=64, num_conv=16, upscale=4):
+            super().__init__()
+            self.upscale = upscale
+            self.body = nn.ModuleList()
+            self.body.append(nn.Conv2d(num_in_ch, num_feat, 3, 1, 1))
+            self.body.append(nn.PReLU(num_parameters=num_feat))
+            for _ in range(num_conv):
+                self.body.append(nn.Conv2d(num_feat, num_feat, 3, 1, 1))
+                self.body.append(nn.PReLU(num_parameters=num_feat))
+            self.body.append(nn.Conv2d(num_feat, num_out_ch * upscale * upscale, 3, 1, 1))
+            self.upsampler = nn.PixelShuffle(upscale)
+
+        def forward(self, x):
+            out = x
+            for layer in self.body:
+                out = layer(out)
+            out = self.upsampler(out)
+            return out + F.interpolate(x, scale_factor=self.upscale, mode="nearest")
+
+    wpath = os.path.join(os.path.dirname(src), fname)
+    if not os.path.exists(wpath):
+        download(url, wpath)
+    ck = torch.load(wpath, map_location="cpu")
+    ck = ck.get("params_ema") or ck.get("params") or ck
+    net = SRVGGNetCompact(num_conv=nconv)
+    net.load_state_dict(ck, strict=True)
+    dev = torch.device("cuda")
+    net = net.half().to(dev).eval()
+
+    w, h, fps = info["width"], info["height"], info["fps"] or 25.0
+    ow, oh = int(round(w * scale / 2)) * 2, int(round(h * scale / 2)) * 2
+    dec = subprocess.Popen(["ffmpeg", "-v", "error", "-i", src, "-an", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                           stdout=subprocess.PIPE)
+    enc_cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "%dx%d" % (ow, oh),
+               "-r", "%g" % fps, "-i", "-"]
+    has_audio = info.get("has_audio")
+    if has_audio:
+        enc_cmd += ["-i", src, "-map", "0:v:0", "-map", "1:a:0?", "-c:a", "aac", "-b:a", "160k"]
+    enc_cmd += ["-c:v", "libx264", "-crf", "18", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-movflags", "+faststart", dst]
+    enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE)
+    fsize, n, total = w * h * 3, 0, max(int((info["duration"] or 0) * fps), 1)
+    try:
+        with torch.no_grad():
+            while True:
+                buf = dec.stdout.read(fsize)
+                if len(buf) < fsize:
+                    break
+                fr = np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 3)
+                t = torch.from_numpy(fr.copy()).to(dev).permute(2, 0, 1).unsqueeze(0).half() / 255.0
+                o = net(t)
+                if abs(scale - 4.0) > 1e-6:
+                    o = F.interpolate(o.float(), size=(oh, ow), mode="bicubic", align_corners=False)
+                o = (o.clamp(0, 1) * 255.0).round().byte().squeeze(0).permute(1, 2, 0).cpu().numpy()
+                enc.stdin.write(o.tobytes())
+                n += 1
+                if progress and n % 50 == 0:
+                    progress("رفع الدقة بالذكاء الاصطناعي %d%%" % min(99, n * 100 // total))
+    finally:
+        try:
+            enc.stdin.close()
+        except Exception:
+            pass
+        enc.wait()
+        dec.kill()
+    if enc.returncode != 0 or n == 0:
+        raise RuntimeError("فشل ترميز ناتج رفع الدقة (%d إطاراً)" % n)
+
+
 async def run_ffmpeg_cwd(args, total, report, cwd):
     return await run_ffmpeg(args, total, report, cwd=cwd)
 
@@ -632,6 +752,45 @@ async def run_ffmpeg(args, total, report, cwd=None):
     err = (await err_task).decode("utf-8", "ignore")
     if proc.returncode != 0:
         raise PlanError("فشل ffmpeg: " + err.strip()[-600:])
+
+
+async def upscale_stage(out, val, work_dir, say, warnings):
+    """رفع الدقة: بالذكاء الاصطناعي على GPU إن أمكن، وإلا بالطريقة الكلاسيكية (lanczos + شحذ) مع تحذير صريح."""
+    val = val if isinstance(val, dict) else {"scale": val}
+    scale = float(_num(val.get("scale"), 2) or 2)
+    scale = min(max(scale, 1.25), 4.0)
+    style = str(val.get("style") or "general")
+    info = await asyncio.to_thread(probe, out)
+    ext = os.path.splitext(out)[1].lstrip(".") or "mp4"
+    dst = os.path.join(work_dir, "upscaled." + ext)
+    why = None
+    if not _gpu_ready():
+        why = "لا يوجد GPU على هذا العامل (شغّل عامل GPU)"
+    elif (info["duration"] or 0) > ESRGAN_MAX_SECONDS:
+        why = "المدة أطول من %d دقيقة" % (ESRGAN_MAX_SECONDS // 60)
+    elif info["height"] > ESRGAN_MAX_INPUT_H:
+        why = "ارتفاع المصدر %dp أكبر من %dp" % (info["height"], ESRGAN_MAX_INPUT_H)
+    if why is None:
+        loop = asyncio.get_running_loop()
+
+        def prog(m):
+            asyncio.run_coroutine_threadsafe(say(m), loop)
+        try:
+            await say("رفع الدقة بالذكاء الاصطناعي (تنزيل النموذج...)")
+            await asyncio.to_thread(esrgan_upscale, out, dst, scale, style, info, prog)
+            os.replace(dst, out)
+            warnings.append("رُفعت الدقة بالذكاء الاصطناعي (Real-ESRGAN) ×%g" % scale)
+            return out
+        except Exception as e:
+            why = "فشل الذكاء الاصطناعي: %s" % str(e)[:200]
+    warnings.append("لم يُستعمل الذكاء الاصطناعي (%s) — استُعمل التكبير الكلاسيكي" % why)
+    await say("رفع الدقة (كلاسيكي)")
+    args = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", out,
+            "-vf", "scale=trunc(iw*%g/2)*2:trunc(ih*%g/2)*2:flags=lanczos,unsharp=5:5:0.8:3:3:0.4" % (scale, scale),
+            "-c:v", "libx264", "-crf", "18", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "copy", dst]
+    await run_ffmpeg(args, 0, say)
+    os.replace(dst, out)
+    return out
 
 
 async def process(cmd, send, work_dir=WORK_DIR):
@@ -724,6 +883,8 @@ async def process(cmd, send, work_dir=WORK_DIR):
             out = os.path.join(work_dir, "output." + plan["ext"])
             await say("معالجة الفيديو")
             await run_ffmpeg(plan["args"] + [out], plan["eff_duration"] or info["duration"], say)
+            if "esrgan" in ops:
+                out = await upscale_stage(out, ops["esrgan"].get("value"), work_dir, say, warnings)
             files.append({"name": "output", "kind": "video", "path": out, "size": os.path.getsize(out)})
 
         final_url = ""
@@ -756,8 +917,47 @@ command_queue = None
 _active_ws = None
 
 
+# سجلّ المهام في ذاكرة العامل: يبقى ما دام العامل حياً، فيسترجعه التطبيق بأمر «jobs» حتى لو أُغلقت شاشة الهاتف أثناء العمل.
+JOBS = {}
+MAX_JOBS = 30
+
+
+def _job_update(p):
+    rid = p.get("request_id")
+    if not rid:
+        return
+    j = JOBS.setdefault(rid, {"request_id": rid, "status": "queued", "stage": "في الطابور", "log": [],
+                              "created": time.time(), "title": "", "command": "", "target": KIND})
+    st = p.get("status")
+    if st:
+        j["status"] = st
+    if st == "running" and p.get("stage"):
+        j["stage"] = p["stage"]
+        if not j["log"] or j["log"][-1] != p["stage"]:
+            j["log"].append(p["stage"])
+            del j["log"][:-25]
+    if st in ("done", "done_no_upload"):
+        j["stage"] = "اكتمل"
+        j["files"] = [{k: v for k, v in f.items() if k != "local"} for f in (p.get("files") or [])]
+        j["warnings"] = list(p.get("warnings") or [])
+        j["final_video_url"] = p.get("final_video_url", "")
+    if st == "error":
+        j["stage"] = "فشل"
+        j["error"] = str(p.get("error", ""))[-600:]
+    j["updated"] = time.time()
+    while len(JOBS) > MAX_JOBS:
+        JOBS.pop(next(iter(JOBS)))
+
+
+def _jobs_payload():
+    return {"channel": "video", "status": "jobs", "kind": KIND, "busy": _busy,
+            "queued": command_queue.qsize() if command_queue is not None else 0,
+            "jobs": list(JOBS.values())}
+
+
 async def send_result(payload):
     payload.setdefault("channel", "video")
+    _job_update(payload)
     if _active_ws is not None:
         try:
             await _active_ws.send(json.dumps(payload, ensure_ascii=False))
@@ -792,11 +992,22 @@ async def listen_forever():
                             await asyncio.sleep(1)
                             os._exit(0)
                         continue
+                    if data.get("command") == "jobs":
+                        if tgt and tgt != KIND:
+                            continue
+                        await send_result(_jobs_payload())  # بلا _touch: الاستعلام لا يطيل عمر العامل
+                        continue
                     if data.get("command") in ("process_video", "split_tracks", "hls_publish"):
                         if tgt and tgt != KIND:
                             continue  # الأمر لعامل آخر (cpu/gpu)
                         print("📥 أمر:", data.get("command"), data.get("request_id"))
                         _touch()
+                        rid = data.get("request_id")
+                        if rid:
+                            _job_update({"request_id": rid, "status": "queued"})
+                            JOBS[rid]["command"] = str(data.get("command"))
+                            JOBS[rid]["title"] = str(data.get("title") or "")[:80]
+                            await send_result({"request_id": rid, "status": "accepted", "kind": KIND})
                         await command_queue.put(data)
         except Exception as e:
             print("⚠️ فشل الاتصال (%s: %s) — إعادة المحاولة بعد %ds" % (type(e).__name__, e, RECONNECT_DELAY_SECONDS))
@@ -818,8 +1029,9 @@ async def idle_watchdog():
     """يغلق العامل (وبالتالي جلسة Kaggle) إذا مرّ وقت طويل بلا أوامر، كي لا تُستهلك الحصة."""
     while True:
         await asyncio.sleep(30)
-        if not _busy and time.time() - _last_activity > IDLE_EXIT_SECONDS:
-            print("💤 خمول %d ثانية — يغلق العامل نفسه" % IDLE_EXIT_SECONDS)
+        limit = IDLE_AFTER_JOB_SECONDS if JOBS else IDLE_EXIT_SECONDS
+        if not _busy and (command_queue is None or command_queue.empty()) and time.time() - _last_activity > limit:
+            print("💤 خمول %d ثانية — يغلق العامل نفسه" % limit)
             await send_result({"status": "shutdown", "kind": KIND, "reason": "idle"})
             await asyncio.sleep(1)
             os._exit(0)
